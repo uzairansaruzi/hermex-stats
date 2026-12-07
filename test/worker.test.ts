@@ -1,6 +1,7 @@
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import worker from '../src/index';
+import { weekOf } from '../src/dashboard';
 import source from '../src/index?raw';
 import accessSource from '../src/access?raw';
 import storeSource from '../src/store?raw';
@@ -38,6 +39,8 @@ async function token(claims: Record<string, unknown> = {}, key = teamKey.private
   const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(unsigned));
   return `${unsigned}.${encode(new Uint8Array(signature))}`;
 }
+
+const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
 
 function dashboard(jwt?: string, host = 'stats.test') {
   return worker.fetch(new Request(`https://${host}/`, { headers: jwt ? { 'cf-access-jwt-assertion': jwt } : {} }), env);
@@ -111,7 +114,6 @@ it('never stores or reads the connecting address', async () => {
 });
 
 it('serves the dashboard only for a valid Access token', async () => {
-  await post(report);
   const refused = [
     undefined,
     await token({}, otherKey.privateKey),
@@ -123,7 +125,15 @@ it('serves the dashboard only for a valid Access token', async () => {
   // Reaching the Worker by another hostname changes nothing without a token.
   expect((await dashboard(undefined, 'hermex-stats.example.workers.dev')).status).toBe(403);
 
-  const response = await dashboard(await token());
-  expect(response.status).toBe(200);
-  expect(await response.text()).toContain('2026-W46');
+  expect((await dashboard(await token())).status).toBe(200);
+});
+
+it('lists weeks without reports, marks the week still arriving, and keeps install weeks older than the scope', async () => {
+  const lastWeek = weekOf(daysAgo(7));
+  const weekBefore = weekOf(daysAgo(14));
+  await post({ ...report, week: lastWeek, install_day: daysAgo(7 * 21) });
+  const html = await (await dashboard(await token())).text();
+  expect(html).toContain(`${lastWeek} <span class="dim">arriving until`);
+  expect(html).toContain(`<td>${weekBefore}</td><td>0</td>`);
+  expect(html).toContain('<th>+20</th>');
 });
