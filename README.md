@@ -26,15 +26,15 @@ Nothing is published. The only public route is the one that accepts reports; eve
 | Method | Route | Who | Result |
 | --- | --- | --- | --- |
 | POST | `/v1/report` | Anyone | `204` stored; `400` not exactly a supported report; `413` over 8 KB (refused before parsing); `415` not `application/json`. No body in any reply. |
-| GET | `/` | Access only | The dashboard. `?weeks=N` scopes it to the latest N report weeks (default 12). |
+| GET | `/` | Access only | The dashboard. `?weeks=N` scopes it to the N calendar weeks up to the one just ended (default 12). |
 
 Every route except `POST /v1/report` checks the Cloudflare Access token itself (`Cf-Access-Jwt-Assertion`): RS256 signature against the team's public keys, issuer, the dashboard application's audience, and expiry. A request without a valid token is refused with `403`, whatever hostname it arrived on.
 
-[`src/contract.ts`](src/contract.ts) holds one validator per supported format version, chosen by `v`. Version 1 is the only one today. A later version that adds fields adds nullable columns in a new migration; old rows are never rewritten.
+[`src/contract.ts`](src/contract.ts) holds one validator per supported format version, chosen by `v`. Versions 1 and 2 are supported. A later version that adds fields adds nullable columns in a new migration; old rows are never rewritten.
 
 ## Dashboard
 
-One server-rendered page of plain tables with inline bars: reports received per week and month, retention by install week, Hermes versus webui, server versions and Hermes server gateways, feature usage grouped by Hermes-only, webui-only and mixed phones, the tip and star card funnel, app and iOS versions, completed responses per week, and server counts. Every count is labelled "reports received": nothing proves two reports came from different phones.
+One server-rendered page of plain tables with inline bars: reports received per week and month, reports by install week, Hermes versus webui, server versions and Hermes server gateways, feature usage grouped by Hermes-only, webui-only and mixed phones, the tip and star card funnel, app and iOS versions, completed responses per week, and server counts. Every count is labelled "reports received": nothing proves two reports came from different phones. A week's reports arrive during the following week, so the week just ended is marked as still arriving, and a week with no reports shows as zero.
 
 ## Run locally
 
@@ -70,11 +70,14 @@ The checklist below is the owner's. A self-hosted copy follows the same steps wi
      curl -si https://hermex-stats.uzairansar.com/v1/report -H 'content-type: application/json' --data-binary @-
    ```
 
-   Expect `HTTP/2 204`. Open `https://hermex-stats.uzairansar.com/?weeks=520` in a browser, sign in through Access, and find `2000-W01`. Then delete the test row:
+   Expect `HTTP/2 204`. Confirm the row landed, then delete it:
 
    ```sh
+   npx wrangler d1 execute hermex-stats --remote --command "SELECT COUNT(*) FROM reports WHERE week = '2000-W01'"
    npx wrangler d1 execute hermex-stats --remote --command "DELETE FROM reports WHERE week = '2000-W01'"
    ```
+
+   Then open `https://hermex-stats.uzairansar.com/` in a browser and sign in through Access.
 
 10. **Hand the URL to the app.** Record `https://hermex-stats.uzairansar.com/v1/report` on [hermex#1659](https://github.com/uzairansaruzi/hermex/issues/1659); the app builds it in as a fixed address.
 
