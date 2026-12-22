@@ -133,7 +133,18 @@ it('lists weeks without reports, marks the week still arriving, and keeps instal
   const weekBefore = weekOf(daysAgo(14));
   await post({ ...report, week: lastWeek, install_day: daysAgo(7 * 21) });
   const html = await (await dashboard(await token())).text();
-  expect(html).toContain(`${lastWeek} <span class="dim">arriving until`);
+  expect(html).toContain(`${lastWeek} <span class="dim">mostly arriving until`);
   expect(html).toContain(`<td>${weekBefore}</td><td>0</td>`);
   expect(html).toContain('<th>+20</th>');
+});
+
+it('shows each week\'s Hermes versions as a share of that week, by release line', async () => {
+  const hermes = (week: string, ...versions: string[]) => post({
+    ...report, week, servers: { hermes: versions.length, webui: 0, versions: versions.map(version => ({ kind: 'hermes', version })) },
+  });
+  await hermes(weekOf(daysAgo(14)), '0.23.1', '0.23.4');
+  await hermes(weekOf(daysAgo(7)), '0.23.4', '1.0.0', '1.0.2', '1.0.2');
+  const html = await (await dashboard(await token())).text();
+  expect(html).toContain('<td>1.0</td><td>75% <span class="dim">3</span></td><td>0% <span class="dim">0</span></td>');
+  expect(html).toContain('<td>0.23</td><td>25% <span class="dim">1</span></td><td>100% <span class="dim">2</span></td>');
 });
