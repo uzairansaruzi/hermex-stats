@@ -1,9 +1,10 @@
 import { features } from './contract';
 
 // The owner's private page: plain server-rendered tables with inline bars, scoped to the
-// `?weeks=` calendar weeks (12 by default) up to the week just ended. A week's reports arrive
-// during the following week, so the week just ended is still filling. Every count is
-// "reports received"; nothing proves two reports came from different phones.
+// `?weeks=` calendar weeks (12 by default) up to the week just ended. Most of a week's reports
+// arrive during the following week, so the week just ended is still filling; a phone opened later
+// than that still sends the week it missed. Every count is "reports received"; nothing proves two
+// reports came from different phones.
 
 const groups = ['hermes', 'webui', 'mixed', 'none'] as const;
 type Group = (typeof groups)[number];
@@ -22,7 +23,7 @@ const featureLabels: Partial<Record<(typeof features)[number], string>> = {
 interface WeekRow { week: string; reports: number; first_of_month: number; responses: number; hermes: number; webui: number; mixed: number; none: number }
 interface CohortRow { install_day: string; week: string; reports: number }
 interface ResponsesRow { week: string; responses: number }
-interface VersionRow { kind: string; version: string; reports: number }
+interface ServersRow { week: string; label: string; servers: number }
 interface CountRow { label: string; reports: number }
 type GroupRow = { grp: Group; reports: number } & Record<string, number>;
 type CardRow = Record<string, number>;
@@ -68,11 +69,31 @@ function table(title: string, headers: string[], rows: (string | number)[][], no
 </table></section>`;
 }
 
-/** A counted list with a bar per row, largest first. */
-function spread(title: string, rows: CountRow[]): string {
-  const max = Math.max(0, ...rows.map(row => row.reports));
-  return table(title, ['', 'Reports received', ''], rows.map(row => [escape(row.label), row.reports, bar(row.reports, max)]));
+const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
+
+/** A counted list with a bar per row, in the order given. Rows past `limit` become one last row. */
+function spread(title: string, rows: CountRow[], limit = rows.length): string {
+  const rest = rows.slice(limit);
+  const shown = rest.length ? [...rows.slice(0, limit), { label: `${rest.length} others`, reports: sum(rest.map(row => row.reports)) }] : rows;
+  const max = Math.max(0, ...shown.map(row => row.reports));
+  return table(title, ['', 'Reports received', ''], shown.map(row => [escape(row.label), row.reports, bar(row.reports, max)]));
 }
+
+/** Each label's share of the Hermes servers in a week's reports, one column per week that has any. */
+function weeklyShare(title: string, rows: ServersRow[], note: string): string {
+  const weeks = [...new Set(rows.map(row => row.week))].sort().reverse();
+  const labels = [...new Set(rows.map(row => row.label))].sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+  const servers = (week: string, label?: string) =>
+    sum(rows.filter(row => row.week === week && (label === undefined || row.label === label)).map(row => row.servers));
+  return table(title, ['', ...weeks.map(week => `${week} (${servers(week)})`)],
+    labels.map(label => [escape(label), ...weeks.map(week => {
+      const count = servers(week, label);
+      return `${percent(count, servers(week))} <span class="dim">${count}</span>`;
+    })]), note);
+}
+
+/** `0.23.4` as `0.23`; `other` and `unknown` stay as they are. */
+const releaseLine = (version: string) => version.split('.').slice(0, 2).join('.');
 
 export async function renderDashboard(db: D1Database, url: URL): Promise<Response> {
   const requested = Number.parseInt(url.searchParams.get('weeks') ?? '', 10);
@@ -83,17 +104,20 @@ export async function renderDashboard(db: D1Database, url: URL): Promise<Respons
   const since = addWeeks(latest, 1 - scope);
   const arrivalsEnd = isoDay(new Date(mondayOf(current).getTime() + 6 * 86_400_000));
 
+  const hermesServersBy = (label: string) => `SELECT week, ${label} AS label, COUNT(*) AS servers
+    FROM reports, json_each(reports.server_versions) AS entry WHERE week BETWEEN ? AND ? AND json_extract(entry.value, '$.kind') = 'hermes'
+    GROUP BY week, label`;
+  const countBy = (column: 'country' | 'language' | 'device_model' | 'days_active') =>
+    `SELECT COALESCE(${column}, 'unknown') AS label, COUNT(*) AS reports FROM reports WHERE week BETWEEN ? AND ?
+     GROUP BY label ORDER BY ${column === 'days_active' ? 'label' : 'reports DESC'}`;
   const query = <T>(sql: string) => db.prepare(sql).bind(since, latest).all<T>().then(result => result.results);
-  const [weeklyRows, cohorts, versions, gateways, appVersions, osVersions, serverCounts, byGroup, [cardTotals], responses] = await Promise.all([
+  const [weeklyRows, cohorts, versions, gateways, appVersions, osVersions, serverCounts, byGroup, [cardTotals], responses, countries, languages, devices, activeDays] = await Promise.all([
     query<WeekRow>(`SELECT week, COUNT(*) AS reports, SUM(first_report_of_month) AS first_of_month, SUM(completed_responses) AS responses,
       ${groups.map(group => `SUM(${groupSql} = '${group}') AS ${group}`).join(', ')}
       FROM reports WHERE week BETWEEN ? AND ? GROUP BY week ORDER BY week DESC`),
     query<CohortRow>('SELECT install_day, week, COUNT(*) AS reports FROM reports WHERE week BETWEEN ? AND ? GROUP BY install_day, week'),
-    query<VersionRow>(`SELECT json_extract(entry.value, '$.kind') AS kind, json_extract(entry.value, '$.version') AS version, COUNT(DISTINCT reports.id) AS reports
-      FROM reports, json_each(reports.server_versions) AS entry WHERE week BETWEEN ? AND ? GROUP BY kind, version ORDER BY kind, reports DESC`),
-    query<CountRow>(`SELECT COALESCE(json_extract(entry.value, '$.gateway'), 'not reported (format 1)') AS label, COUNT(DISTINCT reports.id) AS reports
-      FROM reports, json_each(reports.server_versions) AS entry WHERE week BETWEEN ? AND ? AND json_extract(entry.value, '$.kind') = 'hermes'
-      GROUP BY label ORDER BY reports DESC`),
+    query<ServersRow>(hermesServersBy("json_extract(entry.value, '$.version')")),
+    query<ServersRow>(hermesServersBy("COALESCE(json_extract(entry.value, '$.gateway'), 'not reported (format 1)')")),
     query<CountRow>(`SELECT channel || ' ' || app_version AS label, COUNT(*) AS reports FROM reports WHERE week BETWEEN ? AND ? GROUP BY label ORDER BY reports DESC`),
     query<CountRow>('SELECT os_version AS label, COUNT(*) AS reports FROM reports WHERE week BETWEEN ? AND ? GROUP BY label ORDER BY reports DESC'),
     query<CountRow>(`SELECT CASE WHEN servers_hermes + servers_webui >= 5 THEN '5 or more' ELSE CAST(servers_hermes + servers_webui AS TEXT) END AS label,
@@ -104,11 +128,15 @@ export async function renderDashboard(db: D1Database, url: URL): Promise<Respons
     query<CardRow>(`SELECT ${cards.flatMap(card => cardSteps.map(step => `SUM(card_${card}_${step}) AS card_${card}_${step}`)).join(', ')}
       FROM reports WHERE week BETWEEN ? AND ?`),
     query<ResponsesRow>('SELECT week, completed_responses AS responses FROM reports WHERE week BETWEEN ? AND ? ORDER BY completed_responses'),
+    query<CountRow>(countBy('country')),
+    query<CountRow>(countBy('language')),
+    query<CountRow>(countBy('device_model')),
+    query<CountRow>(countBy('days_active')),
   ]);
 
   const reported = new Map(weeklyRows.map(row => [row.week, row]));
   const weekly = scopeWeeks.map(week => reported.get(week) ?? { week, reports: 0, first_of_month: 0, responses: 0, hermes: 0, webui: 0, mixed: 0, none: 0 });
-  const weekLabel = (week: string) => week === latest ? `${escape(week)} <span class="dim">arriving until ${arrivalsEnd}</span>` : escape(week);
+  const weekLabel = (week: string) => week === latest ? `${escape(week)} <span class="dim">mostly arriving until ${arrivalsEnd}</span>` : escape(week);
   const responsesByWeek = new Map<string, number[]>();
   for (const row of responses) {
     const sorted = responsesByWeek.get(row.week) ?? [];
@@ -120,7 +148,7 @@ export async function renderDashboard(db: D1Database, url: URL): Promise<Respons
   const maxWeekly = Math.max(0, ...weekly.map(row => row.reports));
   sections.push(table('Reports received per week', ['Week', 'Reports received', ''],
     weekly.map(row => [weekLabel(row.week), row.reports, bar(row.reports, maxWeekly)]),
-    'A week\'s reports arrive during the week after it, so the latest week is still filling.'));
+    'Most of a week\'s reports arrive during the week after it, so the latest week is still filling. A phone opened later still sends the last week it was used, so older weeks can grow too.'));
 
   const months = new Map<string, number>();
   for (const row of weekly) {
@@ -140,19 +168,24 @@ export async function renderDashboard(db: D1Database, url: URL): Promise<Respons
     cohortCells.set(cohort, cells);
   }
   const span = Math.max(0, ...[...cohortCells.values()].map(cells => cells.length - 1));
+  const cohortRow = (cohort: string, cells: number[]) => {
+    const peak = Math.max(...cells.filter(Boolean));
+    return Array.from({ length: span + 1 }, (_, offset) => {
+      const reports = cells[offset];
+      if (reports === undefined) return '';
+      return offset === weeksBetween(cohort, latest) ? `${reports} <span class="dim">…</span>` : `${reports} <span class="dim">${percent(reports, peak)}</span>`;
+    });
+  };
   sections.push(table('Reports by install week', ['Install week', ...Array.from({ length: span + 1 }, (_, week) => `+${week}`)],
-    [...cohortCells].sort(([a], [b]) => (a < b ? 1 : -1)).map(([cohort, cells]) => [escape(cohort), ...Array.from({ length: span + 1 }, (_, week) => cells[week] ?? '')]),
-    'Reports received for each install week, by weeks since install. Hermex 1.7 (2026-W39) first recorded the install day, so earlier installs count from their first launch of 1.7 or later. Install day resets on reinstall.'));
+    [...cohortCells].sort(([a], [b]) => (a < b ? 1 : -1)).map(([cohort, cells]) => [escape(cohort), ...cohortRow(cohort, cells)]),
+    'Reports received for each install week, by weeks since install, as a share of that install week\'s best week: people allow reports over several weeks, so the first is no baseline. … is the week still filling. Hermex 1.7 (2026-W39) first recorded the install day, so earlier installs count from their first launch of 1.7 or later. Install day resets on reinstall.'));
 
   sections.push(table('Hermes and webui per week', ['Week', ...groups.map(group => groupLabels[group])],
     weekly.map(row => [weekLabel(row.week), ...groups.map(group => `${row[group]} <span class="dim">${percent(row[group], row.reports)}</span>`)])));
 
-  const kinds = [...new Set(versions.map(row => row.kind))];
-  for (const kind of kinds) {
-    sections.push(spread(`${kind === 'hermes' ? 'Hermes' : 'webui'} server versions at send`, versions.filter(row => row.kind === kind).map(row => ({ label: row.version, reports: row.reports }))));
-  }
-
-  if (gateways.length) sections.push(spread('Hermes server gateways at send', gateways));
+  sections.push(weeklyShare('Hermes server versions per week', versions.map(row => ({ ...row, label: releaseLine(row.label) })),
+    'Share of the Hermes servers in each week\'s reports, by release line.'));
+  sections.push(weeklyShare('Hermes server gateways per week', gateways, 'Share of the Hermes servers in each week\'s reports.'));
 
   const groupTotals = new Map(byGroup.map(row => [row.grp, row]));
   const shownGroups = groups.filter(group => groupTotals.has(group));
@@ -176,7 +209,8 @@ export async function renderDashboard(db: D1Database, url: URL): Promise<Respons
 
   sections.push(table('Completed responses per week', ['Week', 'Total', 'Mean per report', 'Median per report'],
     weekly.map(row => [weekLabel(row.week), row.responses, row.reports ? Math.round(row.responses / row.reports) : 0, median(responsesByWeek.get(row.week) ?? [])])));
-  sections.push(spread('Servers configured at send', serverCounts));
+  sections.push(spread('Days active in the week', activeDays), spread('Servers configured at send', serverCounts),
+    spread('Countries', countries, 15), spread('Languages', languages), spread('Device models', devices, 15));
 
   return page(scope, `<p class="note">${scope} week${scope === 1 ? '' : 's'}, ${escape(since)} to ${escape(latest)}. Server, setting and version counts are read when a report is sent, the week after the one it covers.
 Every count is reports received: nothing proves two reports came from different phones.</p>${sections.join('\n')}`);
@@ -188,7 +222,7 @@ function page(scope: number, body: string): Response {
 :root { color-scheme: light dark; font: 14px/1.4 -apple-system, system-ui, sans-serif; }
 body { max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
 h1 { font-size: 1.4rem; } h2 { font-size: 1.05rem; margin: 2rem 0 .4rem; }
-table { border-collapse: collapse; width: 100%; } th, td { text-align: left; padding: .25rem .6rem .25rem 0; border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+section { overflow-x: auto; } table { border-collapse: collapse; width: 100%; } th, td { text-align: left; padding: .25rem .6rem .25rem 0; border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
 td { white-space: nowrap; } .bar { display: inline-block; height: .7rem; background: #4f7cff; border-radius: 2px; }
 .dim, .note { opacity: .6; } form { margin: 1rem 0; }
 </style></head><body><h1>Hermex usage reports</h1>
